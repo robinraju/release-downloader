@@ -2,9 +2,9 @@ pull_request_rules:
   - name: Automatic merge PR by dependabot
     conditions:
       - 'author=dependabot[bot]'
-      - 'status-success=build (ubuntu-latest)'
-      - 'status-success=build (macos-latest)'
-      - 'status-success=build (windows-latest)'
+      - 'check-success=build (ubuntu-latest)'
+      - 'check-success=build (macos-latest)'
+      - 'check-success=build (windows-latest)'
     actions:
       merge:
         method: squash
