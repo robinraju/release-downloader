@@ -38890,22 +38890,28 @@ const unescape$1 = (s, { windowsPathsNoEscape = false, magicalBraces = true, } =
     if (windowsPathsNoEscape && s.startsWith('@(!)')) {
         return ('!' + unescape$1(s.slice(4), { windowsPathsNoEscape, magicalBraces }));
     }
+    // Skip backslash escapes while finding bracket escapes, without
+    // consuming the character before a bracket (which may close the
+    // previous escape).
     if (magicalBraces) {
         return windowsPathsNoEscape ?
             s.replace(/\[([^/\\])\]/g, '$1')
             : s
-                .replace(/((?!\\).|^)\[([^/\\])\]/g, '$1$2')
+                .replace(/\\.|\[([^/\\])\]/g, (match, value) => value ?? match)
                 .replace(/\\([^/])/g, '$1');
     }
     return windowsPathsNoEscape ?
         s.replace(/\[([^/\\{}])\]/g, '$1')
         : s
-            .replace(/((?!\\).|^)\[([^/\\{}])\]/g, '$1$2')
+            .replace(/\\.|\[([^/\\{}])\]/g, (match, value) => value ?? match)
             .replace(/\\([^/{}])/g, '$1');
 };
 
 const DEFAULT_BRACE_EXPAND_MAX = 100_000;
 const DEFAULT_GLOB_STAR_RECURSION_MAX = 200;
+// A limit option must be a finite number. Any other value, such as
+// null, NaN or Infinity, is the same as undefined.
+const limit = (v) => Number.isFinite(v) ? v : undefined;
 // avoid the annoying deprecation flag lol
 const AWE_KEY = ('allowWindow' + 'sEscape');
 const minimatch = (p, pattern, options) => {
@@ -38967,6 +38973,14 @@ const booleanWeights = new Map(Object.keys({
     preserveMultipleSlashes: 0,
     windowsNoMagicRoot: 0,
 }).map((k, i) => [k, 24 * 3 ** i]));
+// JSON.stringify() only reads own keys, so the key is made from the
+// copy that Minimatch gets, which has the inherited keys as its own.
+// It writes NaN and Infinity as null, so those get a string with a
+// prefix. Each string gets a prefix too, so that it is not equal to
+// one of those.
+const jsonKey = (o) => JSON.stringify(copyOptions(o), (_, v) => typeof v === 'string' ? 's' + v
+    : typeof v === 'number' && !Number.isFinite(v) ? 'n' + v
+        : v);
 // The cache key for a set of options. It is a number, unless an
 // option is set to a value that the number can not show, such as
 // normalize or an uncommon platform. Then it is a JSON string.
@@ -39002,7 +39016,7 @@ const optionsKey = (o) => {
                 else if (p === 'linux')
                     n += 9;
                 else
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 break;
             }
             case 'optimizationLevel':
@@ -39015,19 +39029,22 @@ const optionsKey = (o) => {
                         : v >= 1 ? 0
                             : 2;
                 break;
+            // the same test as Minimatch: only a finite number is a limit
             case 'braceExpandMax':
-                if (v !== undefined && v !== DEFAULT_BRACE_EXPAND_MAX) {
-                    return JSON.stringify(o);
+                if ((limit(v) ?? DEFAULT_BRACE_EXPAND_MAX) !==
+                    DEFAULT_BRACE_EXPAND_MAX) {
+                    return jsonKey(o);
                 }
                 break;
             case 'maxGlobstarRecursion':
-                if (v !== undefined && v !== DEFAULT_GLOB_STAR_RECURSION_MAX) {
-                    return JSON.stringify(o);
+                if ((limit(v) ?? DEFAULT_GLOB_STAR_RECURSION_MAX) !==
+                    DEFAULT_GLOB_STAR_RECURSION_MAX) {
+                    return jsonKey(o);
                 }
                 break;
             case 'normalize':
                 if (v !== undefined)
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 break;
             default:
                 // unknown keys have no weight
@@ -39153,7 +39170,7 @@ const braceExpand = (pattern, options = {}) => {
     if (options.windowsPathsNoEscape || options[AWE_KEY] === false) {
         p = p.replace(/\[([{}])\]/g, '[\\$1]');
     }
-    return expand(p, { max: options.braceExpandMax });
+    return expand(p, { max: limit(options.braceExpandMax) });
 };
 minimatch.braceExpand = braceExpand;
 // A numeric range with at least this many values is matched as one
@@ -39467,7 +39484,8 @@ class Minimatch {
         options = options || {};
         this.options = options;
         this.maxGlobstarRecursion =
-            options.maxGlobstarRecursion ?? DEFAULT_GLOB_STAR_RECURSION_MAX;
+            limit(options.maxGlobstarRecursion) ??
+                DEFAULT_GLOB_STAR_RECURSION_MAX;
         this.pattern = pattern;
         this.platform = options.platform || defaultPlatform;
         this.isWindows = this.platform === 'win32';
@@ -40114,7 +40132,7 @@ class Minimatch {
         // whole pattern. Throw if either gets too large. A partial split
         // would match some paths and not others, depending on which rows
         // the pass reached first.
-        const { braceExpandMax = DEFAULT_BRACE_EXPAND_MAX } = this.options;
+        const braceExpandMax = limit(this.options.braceExpandMax) ?? DEFAULT_BRACE_EXPAND_MAX;
         let splitCells = 0;
         const maxSplitCells = 1_000_000;
         let didSomething = false;
@@ -40403,7 +40421,7 @@ class Minimatch {
         // now we know that there's one or more body sections, which can
         // be matched anywhere from the 0 index (because the head was pruned)
         // through to the length-fileTailMatch index.
-        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Set());
+        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Array(segments.length).fill(-1));
     }
     // Split the pattern into head, tail, and middle of ** delimited
     // parts. The tail has to be at the end, and the others just have to
@@ -40456,10 +40474,13 @@ class Minimatch {
     bodySegments, 
     // the end of the file portions that the body can match
     fileLength, fileIndex, bodyIndex, partial, globStarDepth, sawTail, 
-    // the places that a walk has already tried, as
-    // bodyIndex * (file.length + 1) + fileIndex. A walk from a place
-    // does the same no matter how it got there, and it only comes back
-    // if it found no match, so a walk that gets to one stops.
+    // for each body segment, the last file index that a walk has
+    // already tried it at, or -1. A walk from a place does the same no
+    // matter how it got there, and it only comes back if it found no
+    // match, so a walk that gets to one stops. The walks of a segment
+    // only go forward: each walk of the one before it tries it at
+    // later places, and starts after the places that walk tried. So
+    // the places it was tried at are the ones up to this index.
     tried) {
         // take the first body segment, and walk from fileIndex to its "after"
         // value at the end
@@ -40498,10 +40519,9 @@ class Minimatch {
         // with partial, the path can end before the body does
         const after = partial ? fileLength : fileLength - need;
         while (fileIndex <= after) {
-            const key = bodyIndex * (file.length + 1) + fileIndex;
-            if (tried.has(key))
+            if (fileIndex <= tried[bodyIndex])
                 return false;
-            tried.add(key);
+            tried[bodyIndex] = fileIndex;
             const m = this.#matchOne(file, body, partial, fileIndex, 0, fileIndex + body.length);
             // if limit exceeded, no match. intentional false negative,
             // acceptable break in correctness for security.
