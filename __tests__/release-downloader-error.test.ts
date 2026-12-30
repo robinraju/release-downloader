@@ -1,4 +1,5 @@
 import { jest } from '@jest/globals'
+import { once } from 'events'
 import * as fs from 'fs'
 import * as http from 'http'
 import * as os from 'os'
@@ -65,6 +66,20 @@ const getSaveFile = (
     fileName: string,
     response: IHttpClientResponse
   ) => Promise<string>
+
+function observeWriteStream(
+  message: PassThrough,
+  observe: (stream: fs.WriteStream) => void
+): void {
+  const pipe = message.pipe.bind(message)
+  message.pipe = ((
+    destination: NodeJS.WritableStream,
+    options?: { end?: boolean }
+  ): NodeJS.WritableStream => {
+    observe(destination as fs.WriteStream)
+    return pipe(destination, options)
+  }) as typeof message.pipe
+}
 
 describe('ReleaseDownloader error handling', () => {
   let downloader: ReleaseDownloader
@@ -200,35 +215,63 @@ describe('ReleaseDownloader error handling', () => {
     })
   })
 
-  test('surfaces response stream failures while saving a file', async () => {
-    const saveFile = getSaveFile(downloader)
-    const message = new PassThrough()
-    const response: IHttpClientResponse = {
-      message: message as unknown as http.IncomingMessage,
-      readBody: async (): Promise<string> => ''
-    }
-
-    message.pipe = ((
-      destination: NodeJS.WritableStream
-    ): NodeJS.WritableStream => {
-      const fileStream = destination as fs.WriteStream
-
-      process.nextTick(() => {
-        fileStream.close()
-        message.emit('error', new Error('socket hang up'))
-        message.destroy()
+  test.each([
+    [
+      'response error',
+      "Download stream failed for 'broken.txt': stream failure"
+    ],
+    ['file error', "Failed to write 'broken.txt': stream failure"],
+    [
+      'premature response close',
+      "Download failed for 'broken.txt': Premature close"
+    ]
+  ])(
+    'closes both streams without logging success on %s',
+    async (direction, expectedMessage) => {
+      const saveFile = getSaveFile(downloader)
+      const message = new PassThrough()
+      const response: IHttpClientResponse = {
+        message: message as unknown as http.IncomingMessage,
+        readBody: async (): Promise<string> => ''
+      }
+      const stdout = jest.spyOn(process.stdout, 'write')
+      let fileStream: fs.WriteStream | undefined
+      observeWriteStream(message, stream => {
+        fileStream = stream
+        stream.once('open', () => {
+          const failedStream = direction === 'file error' ? stream : message
+          failedStream.destroy(
+            direction === 'premature response close'
+              ? undefined
+              : new Error('stream failure')
+          )
+        })
       })
 
-      return fileStream
-    }) as typeof message.pipe
-
-    const result = saveFile(outputFilePath, 'broken.txt', response)
-
-    await expect(result).rejects.toMatchObject({
-      name: 'ReleaseDownloaderError',
-      message: "Download stream failed for 'broken.txt': socket hang up"
-    })
-  })
+      try {
+        await expect(
+          saveFile(outputFilePath, 'broken.txt', response)
+        ).rejects.toMatchObject({
+          name: 'ReleaseDownloaderError',
+          message: expectedMessage
+        })
+        expect(fileStream?.destroyed).toBe(true)
+        expect(fileStream?.closed).toBe(true)
+        expect(message.destroyed).toBe(true)
+        expect(message.closed).toBe(true)
+        expect(stdout).not.toHaveBeenCalledWith(
+          expect.stringContaining('Downloaded broken.txt')
+        )
+      } finally {
+        if (fileStream && !fileStream.closed) {
+          const closed = once(fileStream, 'close')
+          fileStream.destroy()
+          await closed
+        }
+        message.destroy()
+      }
+    }
+  )
 
   test('throws FileNotFoundError when the downloaded file is missing after close', async () => {
     const saveFile = getSaveFile(downloader)
@@ -242,25 +285,16 @@ describe('ReleaseDownloader error handling', () => {
       readBody: async (): Promise<string> => ''
     }
 
-    message.pipe = ((
-      destination: NodeJS.WritableStream
-    ): NodeJS.WritableStream => {
-      const fileStream = destination as fs.WriteStream
-
+    observeWriteStream(message, fileStream => {
       fileStream.once('close', () => {
         if (fs.existsSync(missingFilePath)) {
           fs.unlinkSync(missingFilePath)
         }
       })
-
-      fileStream.once('open', () => {
-        fileStream.close()
-      })
-
-      return fileStream
-    }) as typeof message.pipe
+    })
 
     const result = saveFile(outputFilePath, 'missing-after-close.txt', response)
+    message.end('downloaded data')
 
     await expect(result).rejects.toThrow(FileNotFoundError)
   })

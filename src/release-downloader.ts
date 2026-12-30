@@ -2,6 +2,7 @@ import * as core from '@actions/core'
 import * as fs from 'fs'
 import * as io from '@actions/io'
 import * as path from 'path'
+import { pipeline } from 'stream/promises'
 import * as thc from 'typed-rest-client/HttpClient.js'
 import { minimatch } from 'minimatch'
 
@@ -306,44 +307,55 @@ export class ReleaseDownloader {
   ): Promise<string> {
     const outFilePath: string = path.resolve(outputPath, fileName)
     const fileStream: fs.WriteStream = fs.createWriteStream(outFilePath)
+    const responseStream = httpClientResponse.message
 
-    return new Promise((resolve, reject) => {
-      // Handle errors on BOTH streams
-      httpClientResponse.message.on('error', err =>
-        reject(
-          new ReleaseDownloaderError(
-            `Download stream failed for '${fileName}': ${err.message}`,
-            { fileName, outFilePath }
-          )
+    // Keep the first stream error before pipeline propagates it to its peer.
+    let streamError: ReleaseDownloaderError | undefined
+    const recordError = (
+      operation: string,
+      error: NodeJS.ErrnoException
+    ): void => {
+      // On premature close, pipeline can emit an error only on the peer.
+      if (error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+        streamError ??= new ReleaseDownloaderError(
+          `${operation} '${fileName}': ${error.message}`,
+          { fileName, outFilePath }
+        )
+      }
+    }
+    const onDownloadError = (error: Error): void => {
+      recordError('Download stream failed for', error)
+    }
+    const onWriteError = (error: Error): void => {
+      recordError('Failed to write', error)
+    }
+    responseStream.once('error', onDownloadError)
+    fileStream.once('error', onWriteError)
+
+    try {
+      await pipeline(responseStream, fileStream)
+    } catch (error) {
+      throw (
+        streamError ??
+        new ReleaseDownloaderError(
+          `Download failed for '${fileName}': ${(error as Error).message}`,
+          { fileName, outFilePath }
         )
       )
-      fileStream.on('error', err =>
-        reject(
-          new ReleaseDownloaderError(
-            `Failed to write '${fileName}': ${err.message}`,
-            { fileName, outFilePath }
-          )
-        )
+    } finally {
+      responseStream.off('error', onDownloadError)
+      fileStream.off('error', onWriteError)
+    }
+
+    if (!fs.existsSync(outFilePath)) {
+      throw new FileNotFoundError(
+        outFilePath,
+        'Download verification',
+        'The file was not created. This may indicate a network or permissions issue.'
       )
-
-      const outStream = httpClientResponse.message.pipe(fileStream)
-
-      outStream.on('close', () => {
-        // Verify file exists and has content
-        if (!fs.existsSync(outFilePath)) {
-          reject(
-            new FileNotFoundError(
-              outFilePath,
-              'Download verification',
-              'The file was not created. This may indicate a network or permissions issue.'
-            )
-          )
-          return
-        }
-        const stats = fs.statSync(outFilePath)
-        core.info(`Downloaded ${fileName} (${stats.size} bytes)`)
-        resolve(outFilePath)
-      })
-    })
+    }
+    const stats = fs.statSync(outFilePath)
+    core.info(`Downloaded ${fileName} (${stats.size} bytes)`)
+    return outFilePath
   }
 }
